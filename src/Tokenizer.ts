@@ -731,8 +731,59 @@ export class _Tokenizer<ParserOutput = string, RendererOutput = string> {
     }
   }
 
+  /**
+   * Scan for balanced delimiter pairs. Shared by emStrong() and del().
+   */
+  private scanDelimiters(
+    src: string,
+    maskedSrc: string,
+    lDelimMatch: RegExpExecArray,
+    rDelimRegex: RegExp,
+    opts: { requireExactLength?: boolean, supportMidDelim?: boolean } = {},
+  ): { raw: string, lLength: number, rLength: number } | undefined {
+    // unicode Regex counts emoji as 1 char; spread into array for proper count
+    const lLength = [...lDelimMatch[0]].length - 1;
+    let rDelim: string | undefined, rLength: number, delimTotal = lLength, midDelimTotal = 0;
+
+    rDelimRegex.lastIndex = 0;
+
+    // Clip maskedSrc to same section of string as src
+    maskedSrc = maskedSrc.slice(-1 * src.length + lLength);
+
+    let match: RegExpExecArray | null;
+    while ((match = rDelimRegex.exec(maskedSrc)) !== null) {
+      rDelim = match[1] || match[2] || match[3] || match[4] || match[5] || match[6];
+      if (!rDelim) continue;
+
+      rLength = [...rDelim].length;
+
+      if (opts.requireExactLength && rLength !== lLength) continue;
+
+      if (match[3] || match[4]) { // found another Left Delim
+        delimTotal += rLength;
+        continue;
+      } else if (opts.supportMidDelim && (match[5] || match[6])) { // either Left or Right Delim
+        if (lLength % 3 && !((lLength + rLength) % 3)) {
+          midDelimTotal += rLength;
+          continue; // CommonMark Emphasis Rules 9-10
+        }
+      }
+
+      delimTotal -= rLength;
+      if (delimTotal > 0) continue; // Haven't found enough closing delimiters
+
+      // Remove extra characters. e.g. *a*** -> *a*
+      rLength = Math.min(rLength, rLength + delimTotal + midDelimTotal);
+      // char length can be >1 for unicode characters
+      const lastCharLength = [...match[0]][0].length;
+      const raw = src.slice(0, lLength + match.index + lastCharLength + rLength);
+
+      return { raw, lLength, rLength };
+    }
+  }
+
   emStrong(src: string, maskedSrc: string, prevChar = ''): Tokens.Em | Tokens.Strong | undefined {
-    let match = this.rules.inline.emStrongLDelim.exec(src);
+    const match = this.rules.inline.emStrongLDelim.exec(src);
     if (!match) return;
     if (!match[1] && !match[2] && !match[3] && !match[4]) return;
 
@@ -742,63 +793,19 @@ export class _Tokenizer<ParserOutput = string, RendererOutput = string> {
     const nextChar = match[1] || match[3] || '';
 
     if (!nextChar || !prevChar || this.rules.inline.punctuation.exec(prevChar)) {
-      // unicode Regex counts emoji as 1 char; spread into array for proper count (used multiple times below)
-      const lLength = [...match[0]].length - 1;
-      let rDelim, rLength, delimTotal = lLength, midDelimTotal = 0;
+      const rDelimRegex = match[0][0] === '*' ? this.rules.inline.emStrongRDelimAst : this.rules.inline.emStrongRDelimUnd;
+      const result = this.scanDelimiters(src, maskedSrc, match, rDelimRegex, { supportMidDelim: true });
+      if (!result) return;
 
-      const endReg = match[0][0] === '*' ? this.rules.inline.emStrongRDelimAst : this.rules.inline.emStrongRDelimUnd;
-      endReg.lastIndex = 0;
-
-      // Clip maskedSrc to same section of string as src (move to lexer?)
-      maskedSrc = maskedSrc.slice(-1 * src.length + lLength);
-
-      while ((match = endReg.exec(maskedSrc)) !== null) {
-        rDelim = match[1] || match[2] || match[3] || match[4] || match[5] || match[6];
-
-        if (!rDelim) continue; // skip single * in __abc*abc__
-
-        rLength = [...rDelim].length;
-
-        if (match[3] || match[4]) { // found another Left Delim
-          delimTotal += rLength;
-          continue;
-        } else if (match[5] || match[6]) { // either Left or Right Delim
-          if (lLength % 3 && !((lLength + rLength) % 3)) {
-            midDelimTotal += rLength;
-            continue; // CommonMark Emphasis Rules 9-10
-          }
-        }
-
-        delimTotal -= rLength;
-
-        if (delimTotal > 0) continue; // Haven't found enough closing delimiters
-
-        // Remove extra characters. *a*** -> *a*
-        rLength = Math.min(rLength, rLength + delimTotal + midDelimTotal);
-        // char length can be >1 for unicode characters;
-        const lastCharLength = [...match[0]][0].length;
-        const raw = src.slice(0, lLength + match.index + lastCharLength + rLength);
-
-        // Create `em` if smallest delimiter has odd char count. *a***
-        if (Math.min(lLength, rLength) % 2) {
-          const text = raw.slice(1, -1);
-          return {
-            type: 'em',
-            raw,
-            text,
-            tokens: this.lexer.inlineTokens(text),
-          };
-        }
-
-        // Create 'strong' if smallest delimiter has even char count. **a***
-        const text = raw.slice(2, -2);
-        return {
-          type: 'strong',
-          raw,
-          text,
-          tokens: this.lexer.inlineTokens(text),
-        };
+      // Create `em` if smallest delimiter has odd char count. *a***
+      if (Math.min(result.lLength, result.rLength) % 2) {
+        const text = result.raw.slice(1, -1);
+        return { type: 'em', raw: result.raw, text, tokens: this.lexer.inlineTokens(text) };
       }
+
+      // Create 'strong' if smallest delimiter has even char count. **a***
+      const text = result.raw.slice(2, -2);
+      return { type: 'strong', raw: result.raw, text, tokens: this.lexer.inlineTokens(text) };
     }
   }
 
@@ -830,55 +837,18 @@ export class _Tokenizer<ParserOutput = string, RendererOutput = string> {
   }
 
   del(src: string, maskedSrc: string, prevChar = ''): Tokens.Del | undefined {
-    let match = this.rules.inline.delLDelim.exec(src);
+    const match = this.rules.inline.delLDelim.exec(src);
     if (!match) return;
 
     const nextChar = match[1] || '';
 
     if (!nextChar || !prevChar || this.rules.inline.punctuation.exec(prevChar)) {
-      // unicode Regex counts emoji as 1 char; spread into array for proper count
-      const lLength = [...match[0]].length - 1;
-      let rDelim, rLength, delimTotal = lLength;
+      const result = this.scanDelimiters(src, maskedSrc, match, this.rules.inline.delRDelim, { requireExactLength: true });
+      if (!result) return;
 
-      const endReg = this.rules.inline.delRDelim;
-      endReg.lastIndex = 0;
-
-      // Clip maskedSrc to same section of string as src
-      maskedSrc = maskedSrc.slice(-1 * src.length + lLength);
-
-      while ((match = endReg.exec(maskedSrc)) !== null) {
-        rDelim = match[1] || match[2] || match[3] || match[4] || match[5] || match[6];
-
-        if (!rDelim) continue;
-
-        rLength = [...rDelim].length;
-
-        if (rLength !== lLength) continue;
-
-        if (match[3] || match[4]) { // found another Left Delim
-          delimTotal += rLength;
-          continue;
-        }
-
-        delimTotal -= rLength;
-
-        if (delimTotal > 0) continue; // Haven't found enough closing delimiters
-
-        // Remove extra characters
-        rLength = Math.min(rLength, rLength + delimTotal);
-        // char length can be >1 for unicode characters
-        const lastCharLength = [...match[0]][0].length;
-        const raw = src.slice(0, lLength + match.index + lastCharLength + rLength);
-
-        // Create del token - only single ~ or double ~~ supported
-        const text = raw.slice(lLength, -lLength);
-        return {
-          type: 'del',
-          raw,
-          text,
-          tokens: this.lexer.inlineTokens(text),
-        };
-      }
+      // Create del token - only single ~ or double ~~ supported
+      const text = result.raw.slice(result.lLength, -result.lLength);
+      return { type: 'del', raw: result.raw, text, tokens: this.lexer.inlineTokens(text) };
     }
   }
 
